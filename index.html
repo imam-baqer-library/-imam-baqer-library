@@ -84,9 +84,10 @@ footer{text-align:center;color:var(--muted);font-size:11px;padding:10px}
   <label>کتاب</label><select id="loanBook"></select>
   <label>عضو کتابخانه</label><select id="loanBorrower"></select>
   <div class="grid">
-   <div><label>تاریخ امانت</label><input id="loanDate" type="date"></div>
-   <div><label>تاریخ بازگشت مقرر</label><input id="dueDate" type="date"></div>
+   <div><label>تاریخ امانت (شمسی)</label><input id="loanDate" type="text" inputmode="numeric" placeholder="۱۴۰۵/۱۰/۰۹"></div>
+   <div><label>تاریخ بازگشت مقرر (شمسی)</label><input id="dueDate" type="text" inputmode="numeric" placeholder="۱۴۰۵/۱۰/۱۶"></div>
   </div>
+  <p class="muted">تاریخ را به شکل سال/ماه/روز وارد کنید؛ نمونه: ۱۴۰۵/۱۰/۰۹</p>
   <button onclick="createLoan()">ثبت امانت</button><div id="loanMessage"></div>
  </section>
  <section class="panel"><h2>فهرست امانت‌ها</h2><div id="loanList"></div></section>
@@ -102,6 +103,44 @@ const $=id=>document.getElementById(id);
 function message(id,text,error=false){const el=$(id);el.textContent=text;el.className=error?"notice error":"notice"}
 function escapeHTML(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function showAdmin(show){$("loginBox").classList.toggle("hidden",show);$("adminInfo").classList.toggle("hidden",!show);$("adminPanel").classList.toggle("hidden",!show)}
+
+/* Persian calendar helpers. Database dates remain ISO Gregorian YYYY-MM-DD. */
+const jalaliFormatter=new Intl.DateTimeFormat("en-US-u-ca-persian-nu-latn",{year:"numeric",month:"2-digit",day:"2-digit",timeZone:"UTC"});
+function getJalaliParts(date){
+ const parts=jalaliFormatter.formatToParts(date);
+ const value=type=>Number(parts.find(part=>part.type===type)?.value);
+ return {year:value("year"),month:value("month"),day:value("day")};
+}
+function formatJalaliDate(isoDate){
+ if(!isoDate)return "—";
+ const match=String(isoDate).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+ if(!match)return String(isoDate);
+ const date=new Date(Date.UTC(Number(match[1]),Number(match[2])-1,Number(match[3]),12));
+ const p=getJalaliParts(date);
+ return `${p.year}/${String(p.month).padStart(2,"0")}/${String(p.day).padStart(2,"0")}`;
+}
+function todayJalali(){
+ const now=new Date();
+ return formatJalaliDate(`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")}`);
+}
+function parseJalaliDate(input){
+ const digits=String(input??"").trim()
+  .replace(/[۰-۹]/g,d=>"۰۱۲۳۴۵۶۷۸۹".indexOf(d))
+  .replace(/[٠-٩]/g,d=>"٠١٢٣٤٥٦٧٨٩".indexOf(d))
+  .replace(/[.\-]/g,"/");
+ const match=digits.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+ if(!match)return null;
+ const jy=Number(match[1]),jm=Number(match[2]),jd=Number(match[3]);
+ if(jm<1||jm>12||jd<1||jd>31)return null;
+ const start=Date.UTC(jy+621,0,1,12),end=Date.UTC(jy+623,0,1,12);
+ for(let time=start;time<end;time+=86400000){
+  const date=new Date(time),p=getJalaliParts(date);
+  if(p.year===jy&&p.month===jm&&p.day===jd){
+   return `${date.getUTCFullYear()}-${String(date.getUTCMonth()+1).padStart(2,"0")}-${String(date.getUTCDate()).padStart(2,"0")}`;
+  }
+ }
+ return null;
+}
 async function loadLevels(){
  const {data,error}=await db.from("shelf_levels").select("id,level_number,name,shelves(shelf_number,name)").order("id");
  if(error){message("bookMessage","خطا در دریافت قفسه‌ها: "+error.message,true);return}
@@ -201,8 +240,9 @@ async function fillLoanBooks(){
 }
 async function createLoan(){
  if(!isAdmin)return;
- const book_id=$("loanBook").value,borrower_id=$("loanBorrower").value,loan_date=$("loanDate").value,due_date=$("dueDate").value;
- if(!book_id||!borrower_id||!loan_date||!due_date){message("loanMessage","همه اطلاعات امانت را وارد کنید.",true);return}
+ const book_id=$("loanBook").value,borrower_id=$("loanBorrower").value;
+ const loan_date=parseJalaliDate($("loanDate").value),due_date=parseJalaliDate($("dueDate").value);
+ if(!book_id||!borrower_id||!loan_date||!due_date){message("loanMessage","تاریخ‌ها را به شکل شمسی معتبر، مانند ۱۴۰۵/۱۰/۰۹، وارد کنید.",true);return}
  if(due_date<loan_date){message("loanMessage","تاریخ بازگشت نمی‌تواند قبل از تاریخ امانت باشد.",true);return}
  const {data:active,error:checkError}=await db.from("loans").select("id").eq("book_id",Number(book_id)).is("return_date",null);
  if(checkError){message("loanMessage",checkError.message,true);return}
@@ -215,55 +255,42 @@ async function loadLoans(){
  const {data,error}=await db.from("loans").select("id,book_id,borrower_id,loan_date,due_date,return_date,books(title),borrowers(full_name)").order("loan_date",{ascending:false});
  if(error){message("loanMessage","خطا: "+error.message,true);return}
  const rows=data||[];activeLoanBookIds=rows.filter(x=>!x.return_date).map(x=>x.book_id);
- $("loanList").innerHTML=rows.length?rows.map(l=>`<article class="book"><strong>${escapeHTML(l.books?.title||"کتاب")}</strong><p>عضو: ${escapeHTML(l.borrowers?.full_name||"")}</p><p>تاریخ امانت: ${escapeHTML(l.loan_date)} | موعد بازگشت: ${escapeHTML(l.due_date)}</p><p>${l.return_date?`تاریخ بازگشت: ${escapeHTML(l.return_date)}`:"وضعیت: <span class='pill warn'>امانت فعال</span>"}</p>${!l.return_date?`<button onclick="returnBook(${l.id})">ثبت بازگشت کتاب</button>`:""}</article>`).join(""):"<div class='empty'>هنوز امانتی ثبت نشده است.</div>";
+ $("loanList").innerHTML=rows.length?rows.map(l=>`<article class="book"><strong>${escapeHTML(l.books?.title||"کتاب")}</strong><p>عضو: ${escapeHTML(l.borrowers?.full_name||"")}</p><p>تاریخ امانت: ${escapeHTML(formatJalaliDate(l.loan_date))} | موعد بازگشت: ${escapeHTML(formatJalaliDate(l.due_date))}</p><p>${l.return_date?`تاریخ بازگشت: ${escapeHTML(formatJalaliDate(l.return_date))}`:"وضعیت: <span class='pill warn'>امانت فعال</span>"}</p>${!l.return_date?`<button onclick="returnBook(${l.id})">ثبت بازگشت کتاب</button>`:""}</article>`).join(""):"<div class='empty'>هنوز امانتی ثبت نشده است.</div>";
 }
 async function returnBook(id){
- if(!isAdmin)return;const return_date=prompt("تاریخ بازگشت را به شکل YYYY-MM-DD وارد کنید:",new Date().toISOString().slice(0,10));
- if(!return_date)return;if(!/^\d{4}-\d{2}-\d{2}$/.test(return_date)){alert("قالب تاریخ درست نیست.");return}
+ if(!isAdmin)return;
+ const jalaliInput=prompt("تاریخ بازگشت را به شمسی و به شکل ۱۴۰۵/۱۰/۰۹ وارد کنید:",todayJalali());
+ if(!jalaliInput)return;
+ const return_date=parseJalaliDate(jalaliInput);
+ if(!return_date){alert("تاریخ شمسی واردشده معتبر نیست. نمونه: ۱۴۰۵/۱۰/۰۹");return}
  const {error}=await db.from("loans").update({return_date}).eq("id",id).is("return_date",null);
  if(error){alert("ثبت بازگشت انجام نشد: "+error.message);return}
  await loadLoans();await fillLoanBooks();message("loanMessage","بازگشت کتاب ثبت شد.");
 }
 db.auth.onAuthStateChange((event)=>{if(event==="SIGNED_OUT"){isAdmin=false;showAdmin(false)}});
-(async()=>{$("loanDate").value=new Date().toISOString().slice(0,10);await loadBooks();await checkSession()})();
+(async()=>{$("loanDate").value=todayJalali();await loadBooks();await checkSession()})();
 
 /* نصب برنامه */
 let installPrompt=null;
 const installButton=$("installBtn");
 const isStandalone=()=>window.matchMedia("(display-mode: standalone)").matches||window.navigator.standalone===true;
-
-if(!isStandalone()){
-  installButton.style.display="inline-block";
-}
+if(!isStandalone())installButton.style.display="inline-block";
 window.addEventListener("beforeinstallprompt",event=>{
-  event.preventDefault();
-  installPrompt=event;
-  if(!isStandalone()) installButton.style.display="inline-block";
+ event.preventDefault();installPrompt=event;
+ if(!isStandalone())installButton.style.display="inline-block";
 });
 installButton.addEventListener("click",async()=>{
-  if(isStandalone()){
-    installButton.style.display="none";
-    return;
-  }
-  if(installPrompt){
-    installPrompt.prompt();
-    try{
-      const choice=await installPrompt.userChoice;
-      if(choice && choice.outcome==="accepted") installButton.style.display="none";
-    }catch(error){
-      alert("برای نصب، از منوی مرورگر گزینه «نصب برنامه» را انتخاب کنید.");
-    }
-    installPrompt=null;
-    return;
-  }
-  alert("برای نصب برنامه، منوی مرورگر را باز کنید و گزینه «نصب برنامه» یا «افزودن به صفحه اصلی» را انتخاب کنید. اگر این گزینه را نمی‌بینید، صفحه را با مرورگر Chrome باز کنید و پس از چند لحظه دوباره بررسی کنید.");
+ if(isStandalone()){installButton.style.display="none";return}
+ if(installPrompt){
+  installPrompt.prompt();
+  try{const choice=await installPrompt.userChoice;if(choice&&choice.outcome==="accepted")installButton.style.display="none"}
+  catch(error){alert("برای نصب، از منوی مرورگر گزینه «نصب برنامه» را انتخاب کنید.")}
+  installPrompt=null;return;
+ }
+ alert("برای نصب برنامه، منوی مرورگر را باز کنید و گزینه «نصب برنامه» یا «افزودن به صفحه اصلی» را انتخاب کنید. اگر این گزینه را نمی‌بینید، صفحه را با مرورگر Chrome باز کنید و پس از چند لحظه دوباره بررسی کنید.");
 });
-if("serviceWorker" in navigator && location.protocol==="https:"){
-  window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("./sw.js",{scope:"./"}).catch(error=>{
-      console.error("ثبت Service Worker انجام نشد:",error);
-    });
-  });
+if("serviceWorker" in navigator&&location.protocol==="https:"){
+ window.addEventListener("load",()=>navigator.serviceWorker.register("./sw.js",{scope:"./"}).catch(error=>console.error("ثبت Service Worker انجام نشد:",error)));
 }
 </script>
 </body>
