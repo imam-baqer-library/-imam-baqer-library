@@ -68,6 +68,19 @@ footer{text-align:center;color:var(--muted);font-size:11px;padding:10px}
   <button onclick="saveBook()">ذخیره کتاب</button><button class="secondary" onclick="clearBookForm()">پاک کردن فرم</button>
   <div id="bookMessage"></div>
  </section>
+
+ <section class="panel">
+  <h2>گزارش موجودی و فهرست کتاب‌ها</h2>
+  <div class="grid">
+   <div class="notice">تعداد کل کتاب‌ها: <strong id="totalBooks">۰</strong></div>
+   <div class="notice">کتاب‌های موجود: <strong id="availableBooks">۰</strong></div>
+   <div class="notice">کتاب‌های امانت‌داده‌شده: <strong id="borrowedBooks">۰</strong></div>
+  </div>
+  <p class="muted">فهرست کتاب‌ها همراه با نام نویسنده، ناشر، سال انتشار و محل نگهداری دانلود می‌شود.</p>
+  <button class="gold" onclick="exportBooksCSV()">دانلود فهرست کتاب‌ها</button>
+  <div id="reportMessage"></div>
+ </section>
+
  <section class="panel">
   <h2>مدیریت اعضا</h2>
   <div class="grid">
@@ -104,7 +117,6 @@ function message(id,text,error=false){const el=$(id);el.textContent=text;el.clas
 function escapeHTML(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function showAdmin(show){$("loginBox").classList.toggle("hidden",show);$("adminInfo").classList.toggle("hidden",!show);$("adminPanel").classList.toggle("hidden",!show)}
 
-/* Persian calendar helpers. Database dates remain ISO Gregorian YYYY-MM-DD. */
 const jalaliFormatter=new Intl.DateTimeFormat("en-US-u-ca-persian-nu-latn",{year:"numeric",month:"2-digit",day:"2-digit",timeZone:"UTC"});
 function getJalaliParts(date){
  const parts=jalaliFormatter.formatToParts(date);
@@ -141,15 +153,53 @@ function parseJalaliDate(input){
  }
  return null;
 }
+
 async function loadLevels(){
  const {data,error}=await db.from("shelf_levels").select("id,level_number,name,shelves(shelf_number,name)").order("id");
  if(error){message("bookMessage","خطا در دریافت قفسه‌ها: "+error.message,true);return}
- allLevels=data||[];$("level").innerHTML=allLevels.map(x=>`<option value="${x.id}">قفسه ${x.shelves?.shelf_number??"؟"} - طبقه ${x.level_number}</option>`).join("");
+ allLevels=data||[];
+ $("level").innerHTML=allLevels.map(x=>`<option value="${x.id}">قفسه ${x.shelves?.shelf_number??"؟"} - طبقه ${x.level_number}</option>`).join("");
 }
 async function loadBooks(){
  const {data,error}=await db.from("books").select("id,title,author,publisher,publish_year,shelf_level_id,description,is_active,shelf_levels(level_number,shelves(shelf_number))").eq("is_active",true).order("title");
  if(error){message("publicMessage","خطا در دریافت کتاب‌ها: "+error.message,true);return}
- allBooks=data||[];renderBooks();if(isAdmin)fillLoanBooks();
+ allBooks=data||[];
+ renderBooks();
+ if(isAdmin)await fillLoanBooks();
+}
+
+function updateInventorySummary(){
+ const total=allBooks.length;
+ const borrowed=allBooks.filter(book=>activeLoanBookIds.includes(book.id)).length;
+ const available=total-borrowed;
+ if($("totalBooks")){
+  $("totalBooks").textContent=total.toLocaleString("fa-IR");
+  $("availableBooks").textContent=available.toLocaleString("fa-IR");
+  $("borrowedBooks").textContent=borrowed.toLocaleString("fa-IR");
+ }
+}
+function exportBooksCSV(){
+ if(!isAdmin){alert("ابتدا وارد حساب مدیریت شوید.");return}
+ if(!allBooks.length){message("reportMessage","کتابی برای دانلود وجود ندارد.",true);return}
+ const rows=[["ردیف","نام کتاب","نویسنده","ناشر","سال انتشار","شماره قفسه","طبقه","وضعیت","توضیحات"]];
+ allBooks.forEach((book,index)=>{
+  const location=book.shelf_levels;
+  const shelf=location?.shelves?.shelf_number??"نامشخص";
+  const level=location?.level_number??"نامشخص";
+  const status=activeLoanBookIds.includes(book.id)?"امانت داده شده":"موجود";
+  rows.push([index+1,book.title||"",book.author||"",book.publisher||"",book.publish_year||"",shelf,level,status,book.description||""]);
+ });
+ const csv="\uFEFF"+rows.map(row=>row.map(value=>'"'+String(value).replace(/"/g,'""')+'"').join(",")).join("\r\n");
+ const blob=new Blob([csv],{type:"text/csv;charset=utf-8;"});
+ const url=URL.createObjectURL(blob);
+ const link=document.createElement("a");
+ link.href=url;
+ link.download="فهرست-کتابخانه-"+todayJalali().replace(/\//g,"-")+".csv";
+ document.body.appendChild(link);
+ link.click();
+ link.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);
+ message("reportMessage","فهرست کتاب‌ها با موفقیت دانلود شد.");
 }
 function renderBooks(){
  const q=$("search").value.trim().toLowerCase();
@@ -158,23 +208,42 @@ function renderBooks(){
   const loc=b.shelf_levels,shelf=loc?.shelves?.shelf_number??"نامشخص",level=loc?.level_number??"نامشخص",loaned=activeLoanBookIds.includes(b.id);
   return `<article class="book"><strong>${escapeHTML(b.title)}</strong><p>نویسنده: ${escapeHTML(b.author||"—")}</p><p>ناشر: ${escapeHTML(b.publisher||"—")}</p><p>سال انتشار: ${escapeHTML(b.publish_year||"—")}</p><p>محل نگهداری: قفسه ${shelf}، طبقه ${level}</p><p>وضعیت: <span class="pill ${loaned?"warn":""}">${loaned?"امانت داده شده":"موجود"}</span></p>${b.description?`<small>${escapeHTML(b.description)}</small>`:""}${isAdmin?`<div class="actions"><button onclick="editBook(${b.id})">ویرایش</button><button class="danger" onclick="deactivateBook(${b.id})">حذف از فهرست</button></div>`:""}</article>`;
  }).join(""):"<div class='empty'>کتابی با این مشخصات پیدا نشد.</div>";
+ updateInventorySummary();
 }
 $("search").addEventListener("input",renderBooks);
+
 async function login(){
  const email=$("email").value.trim(),password=$("password").value;
  if(!email||!password){message("loginMessage","ایمیل و رمز عبور را وارد کنید.",true);return}
  const {error}=await db.auth.signInWithPassword({email,password});
- if(error){message("loginMessage","ورود ناموفق: "+error.message,true);return}await checkSession();
+ if(error){message("loginMessage","ورود ناموفق: "+error.message,true);return}
+ await checkSession();
 }
-async function logout(){await db.auth.signOut();isAdmin=false;activeLoanBookIds=[];showAdmin(false);await loadBooks();message("loginMessage","از حساب خارج شدید.")}
+async function logout(){
+ await db.auth.signOut();
+ isAdmin=false;activeLoanBookIds=[];showAdmin(false);
+ await loadBooks();
+ message("loginMessage","از حساب خارج شدید.");
+}
 async function checkSession(){
  const {data:{user},error:userError}=await db.auth.getUser();
  if(userError||!user){isAdmin=false;showAdmin(false);return}
  const {data,error}=await db.from("profiles").select("role").eq("id",user.id).single();
- if(error||data?.role!=="admin"){await db.auth.signOut();isAdmin=false;showAdmin(false);message("loginMessage","این حساب دسترسی مدیریت ندارد.",true);return}
- isAdmin=true;showAdmin(true);message("loginMessage","ورود مدیر با موفقیت انجام شد.");await loadAdminData();await loadBooks();
+ if(error||data?.role!=="admin"){
+  await db.auth.signOut();isAdmin=false;showAdmin(false);
+  message("loginMessage","این حساب دسترسی مدیریت ندارد.",true);return;
+ }
+ isAdmin=true;showAdmin(true);
+ message("loginMessage","ورود مدیر با موفقیت انجام شد.");
+ await loadAdminData();
+ await loadBooks();
 }
-async function loadAdminData(){await loadLevels();await loadBorrowers();await loadLoans();await fillLoanBooks()}
+async function loadAdminData(){
+ await loadLevels();
+ await loadBorrowers();
+ await loadLoans();
+ await fillLoanBooks();
+}
 function clearBookForm(){["bookId","title","author","publisher","year","description"].forEach(id=>$(id).value="")}
 async function saveBook(){
  if(!isAdmin)return;
@@ -183,7 +252,9 @@ async function saveBook(){
  const record={title,author:$("author").value.trim(),publisher:$("publisher").value.trim(),publish_year:yearText?Number(yearText):null,shelf_level_id:Number(level),description:$("description").value.trim(),is_active:true};
  const result=id?await db.from("books").update(record).eq("id",Number(id)):await db.from("books").insert(record);
  if(result.error){message("bookMessage","خطا: "+result.error.message,true);return}
- message("bookMessage","اطلاعات کتاب ذخیره شد.");clearBookForm();await loadBooks();
+ message("bookMessage","اطلاعات کتاب ذخیره شد.");
+ clearBookForm();
+ await loadBooks();
 }
 function editBook(id){
  const b=allBooks.find(x=>x.id===id);if(!b)return;
@@ -194,11 +265,15 @@ async function deactivateBook(id){
  if(!isAdmin||!confirm("این کتاب از فهرست عمومی پنهان شود؟"))return;
  const {error}=await db.from("books").update({is_active:false}).eq("id",id);
  if(error){alert("عملیات انجام نشد: "+error.message);return}
- await loadBooks();message("bookMessage","کتاب از فهرست عمومی خارج شد؛ سوابق امانت حفظ شد.");
+ await loadBooks();
+ message("bookMessage","کتاب از فهرست عمومی خارج شد؛ سوابق امانت حفظ شد.");
 }
+
 function cancelBorrowerEdit(){
- editingBorrowerId=null;["borrowerName","borrowerPhone","borrowerCode"].forEach(id=>$(id).value="");
- $("borrowerSaveButton").textContent="ثبت عضو";$("borrowerCancelButton").classList.add("hidden");
+ editingBorrowerId=null;
+ ["borrowerName","borrowerPhone","borrowerCode"].forEach(id=>$(id).value="");
+ $("borrowerSaveButton").textContent="ثبت عضو";
+ $("borrowerCancelButton").classList.add("hidden");
 }
 async function loadBorrowers(){
  const {data,error}=await db.from("borrowers").select("*").order("full_name");
@@ -208,9 +283,15 @@ async function loadBorrowers(){
  $("loanBorrower").innerHTML=allBorrowers.map(b=>`<option value="${b.id}">${escapeHTML(b.full_name)} - ${escapeHTML(b.member_code)}</option>`).join("");
 }
 function editBorrower(id){
- if(!isAdmin)return;const b=allBorrowers.find(x=>Number(x.id)===Number(id));if(!b)return;
- editingBorrowerId=Number(b.id);$("borrowerName").value=b.full_name||"";$("borrowerPhone").value=b.phone||"";$("borrowerCode").value=b.member_code||"";
- $("borrowerSaveButton").textContent="ذخیره ویرایش";$("borrowerCancelButton").classList.remove("hidden");$("borrowerName").scrollIntoView({behavior:"smooth",block:"center"});
+ if(!isAdmin)return;
+ const b=allBorrowers.find(x=>Number(x.id)===Number(id));if(!b)return;
+ editingBorrowerId=Number(b.id);
+ $("borrowerName").value=b.full_name||"";
+ $("borrowerPhone").value=b.phone||"";
+ $("borrowerCode").value=b.member_code||"";
+ $("borrowerSaveButton").textContent="ذخیره ویرایش";
+ $("borrowerCancelButton").classList.remove("hidden");
+ $("borrowerName").scrollIntoView({behavior:"smooth",block:"center"});
 }
 async function addBorrower(){
  if(!isAdmin)return;
@@ -219,24 +300,34 @@ async function addBorrower(){
  const record={full_name,phone,member_code},wasEditing=editingBorrowerId!==null;
  const result=wasEditing?await db.from("borrowers").update(record).eq("id",editingBorrowerId):await db.from("borrowers").insert(record);
  if(result.error){message("borrowerMessage","خطا: "+result.error.message,true);return}
- cancelBorrowerEdit();message("borrowerMessage",wasEditing?"اطلاعات عضو با موفقیت ویرایش شد.":"عضو با موفقیت ثبت شد.");await loadBorrowers();
+ cancelBorrowerEdit();
+ message("borrowerMessage",wasEditing?"اطلاعات عضو با موفقیت ویرایش شد.":"عضو با موفقیت ثبت شد.");
+ await loadBorrowers();
 }
 async function deleteBorrower(id){
- if(!isAdmin)return;const borrower=allBorrowers.find(x=>Number(x.id)===Number(id));if(!borrower)return;
+ if(!isAdmin)return;
+ const borrower=allBorrowers.find(x=>Number(x.id)===Number(id));if(!borrower)return;
  const {data:loans,error:loanError}=await db.from("loans").select("id,return_date").eq("borrower_id",Number(id));
  if(loanError){message("borrowerMessage","امکان بررسی سوابق امانت وجود ندارد: "+loanError.message,true);return}
- if((loans||[]).length){const hasActive=loans.some(x=>!x.return_date);message("borrowerMessage",hasActive?"این عضو امانت فعال دارد و قابل حذف نیست. ابتدا کتاب را تحویل بگیرید.":"برای حفظ سوابق امانت‌های قبلی، حذف این عضو مجاز نیست.",true);return}
+ if((loans||[]).length){
+  const hasActive=loans.some(x=>!x.return_date);
+  message("borrowerMessage",hasActive?"این عضو امانت فعال دارد و قابل حذف نیست. ابتدا کتاب را تحویل بگیرید.":"برای حفظ سوابق امانت‌های قبلی، حذف این عضو مجاز نیست.",true);
+  return;
+ }
  if(!confirm("آیا از حذف عضو «"+borrower.full_name+"» مطمئن هستید؟"))return;
  const {error}=await db.from("borrowers").delete().eq("id",Number(id));
  if(error){message("borrowerMessage","حذف عضو انجام نشد: "+error.message,true);return}
- if(editingBorrowerId===Number(id))cancelBorrowerEdit();message("borrowerMessage","عضو با موفقیت حذف شد.");await loadBorrowers();
+ if(editingBorrowerId===Number(id))cancelBorrowerEdit();
+ message("borrowerMessage","عضو با موفقیت حذف شد.");
+ await loadBorrowers();
 }
 async function fillLoanBooks(){
  const {data,error}=await db.from("loans").select("book_id").is("return_date",null);
  if(error){message("loanMessage","خطا در بررسی امانت‌ها: "+error.message,true);return}
  activeLoanBookIds=(data||[]).map(x=>x.book_id);
  const available=allBooks.filter(b=>!activeLoanBookIds.includes(b.id));
- $("loanBook").innerHTML=available.map(b=>`<option value="${b.id}">${escapeHTML(b.title)}</option>`).join("");renderBooks();
+ $("loanBook").innerHTML=available.map(b=>`<option value="${b.id}">${escapeHTML(b.title)}</option>`).join("");
+ renderBooks();
 }
 async function createLoan(){
  if(!isAdmin)return;
@@ -249,26 +340,35 @@ async function createLoan(){
  if(active?.length){message("loanMessage","این کتاب در حال حاضر امانت داده شده است.",true);return}
  const {error}=await db.from("loans").insert({book_id:Number(book_id),borrower_id:Number(borrower_id),loan_date,due_date});
  if(error){message("loanMessage","خطا: "+error.message,true);return}
- message("loanMessage","امانت با موفقیت ثبت شد.");await loadLoans();await fillLoanBooks();
+ message("loanMessage","امانت با موفقیت ثبت شد.");
+ await loadLoans();
+ await fillLoanBooks();
 }
 async function loadLoans(){
  const {data,error}=await db.from("loans").select("id,book_id,borrower_id,loan_date,due_date,return_date,books(title),borrowers(full_name)").order("loan_date",{ascending:false});
  if(error){message("loanMessage","خطا: "+error.message,true);return}
- const rows=data||[];activeLoanBookIds=rows.filter(x=>!x.return_date).map(x=>x.book_id);
+ const rows=data||[];
+ activeLoanBookIds=rows.filter(x=>!x.return_date).map(x=>x.book_id);
  $("loanList").innerHTML=rows.length?rows.map(l=>`<article class="book"><strong>${escapeHTML(l.books?.title||"کتاب")}</strong><p>عضو: ${escapeHTML(l.borrowers?.full_name||"")}</p><p>تاریخ امانت: ${escapeHTML(formatJalaliDate(l.loan_date))} | موعد بازگشت: ${escapeHTML(formatJalaliDate(l.due_date))}</p><p>${l.return_date?`تاریخ بازگشت: ${escapeHTML(formatJalaliDate(l.return_date))}`:"وضعیت: <span class='pill warn'>امانت فعال</span>"}</p>${!l.return_date?`<button onclick="returnBook(${l.id})">ثبت بازگشت کتاب</button>`:""}</article>`).join(""):"<div class='empty'>هنوز امانتی ثبت نشده است.</div>";
+ updateInventorySummary();
 }
 async function returnBook(id){
- if(!isAdmin)return;
  const jalaliInput=prompt("تاریخ بازگشت را به شمسی و به شکل ۱۴۰۵/۱۰/۰۹ وارد کنید:",todayJalali());
  if(!jalaliInput)return;
  const return_date=parseJalaliDate(jalaliInput);
  if(!return_date){alert("تاریخ شمسی واردشده معتبر نیست. نمونه: ۱۴۰۵/۱۰/۰۹");return}
  const {error}=await db.from("loans").update({return_date}).eq("id",id).is("return_date",null);
  if(error){alert("ثبت بازگشت انجام نشد: "+error.message);return}
- await loadLoans();await fillLoanBooks();message("loanMessage","بازگشت کتاب ثبت شد.");
+ await loadLoans();
+ await fillLoanBooks();
+ message("loanMessage","بازگشت کتاب ثبت شد.");
 }
 db.auth.onAuthStateChange((event)=>{if(event==="SIGNED_OUT"){isAdmin=false;showAdmin(false)}});
-(async()=>{$("loanDate").value=todayJalali();await loadBooks();await checkSession()})();
+(async()=>{
+ $("loanDate").value=todayJalali();
+ await loadBooks();
+ await checkSession();
+})();
 
 /* نصب برنامه */
 let installPrompt=null;
@@ -276,16 +376,22 @@ const installButton=$("installBtn");
 const isStandalone=()=>window.matchMedia("(display-mode: standalone)").matches||window.navigator.standalone===true;
 if(!isStandalone())installButton.style.display="inline-block";
 window.addEventListener("beforeinstallprompt",event=>{
- event.preventDefault();installPrompt=event;
+ event.preventDefault();
+ installPrompt=event;
  if(!isStandalone())installButton.style.display="inline-block";
 });
 installButton.addEventListener("click",async()=>{
  if(isStandalone()){installButton.style.display="none";return}
  if(installPrompt){
   installPrompt.prompt();
-  try{const choice=await installPrompt.userChoice;if(choice&&choice.outcome==="accepted")installButton.style.display="none"}
-  catch(error){alert("برای نصب، از منوی مرورگر گزینه «نصب برنامه» را انتخاب کنید.")}
-  installPrompt=null;return;
+  try{
+   const choice=await installPrompt.userChoice;
+   if(choice&&choice.outcome==="accepted")installButton.style.display="none";
+  }catch(error){
+   alert("برای نصب، از منوی مرورگر گزینه «نصب برنامه» را انتخاب کنید.");
+  }
+  installPrompt=null;
+  return;
  }
  alert("برای نصب برنامه، منوی مرورگر را باز کنید و گزینه «نصب برنامه» یا «افزودن به صفحه اصلی» را انتخاب کنید. اگر این گزینه را نمی‌بینید، صفحه را با مرورگر Chrome باز کنید و پس از چند لحظه دوباره بررسی کنید.");
 });
